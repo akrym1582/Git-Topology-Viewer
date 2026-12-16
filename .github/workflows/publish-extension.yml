@@ -11,6 +11,11 @@ on:
           - patch
           - minor
           - major
+      retry_tag:
+        description: Existing release tag to retry (e.g. v0.4.7; leave blank for a new release)
+        required: false
+        type: string
+        default: ''
       publish_marketplace:
         description: Publish the extension to the Visual Studio Marketplace
         required: true
@@ -19,20 +24,39 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+
+concurrency:
+  group: publish-extension
+  cancel-in-progress: false
 
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: main
+
+      - name: Select existing release tag
+        if: inputs.retry_tag != ''
+        env:
+          RETRY_TAG: ${{ inputs.retry_tag }}
+        run: |
+          if [[ ! "$RETRY_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Retry tag must be a version tag (e.g. v0.4.7).' >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor "refs/tags/$RETRY_TAG" HEAD
+          git checkout --detach "refs/tags/$RETRY_TAG"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
@@ -43,13 +67,21 @@ jobs:
           npm run typecheck
           npm test
 
-      - name: Bump version
+      - name: Resolve release version
         id: version
         env:
           BUMP: ${{ inputs.bump }}
+          RETRY_TAG: ${{ inputs.retry_tag }}
         run: |
-          npm version "$BUMP" --no-git-tag-version
-          echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+          if [[ -z "$RETRY_TAG" ]]; then
+            npm version "$BUMP" --no-git-tag-version
+          fi
+          VERSION=$(node -p "require('./package.json').version")
+          if [[ -n "$RETRY_TAG" && "$RETRY_TAG" != "v$VERSION" ]]; then
+            echo 'Tag does not match package.json version.' >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Build extension
         run: npm run build
@@ -57,9 +89,10 @@ jobs:
       - name: Package extension
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: npx --yes @vscode/vsce package --no-dependencies --out "git-topology-viewer-${VERSION}.vsix"
+        run: npx --yes @vscode/vsce@4.0.2 package --no-dependencies --out "git-topology-viewer-${VERSION}.vsix"
 
       - name: Commit version and tag
+        if: inputs.retry_tag == ''
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -68,18 +101,27 @@ jobs:
           git add package.json package-lock.json
           git commit -m "chore: release v${VERSION}"
           git tag "v${VERSION}"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
-          git push origin "v${VERSION}"
+          git push --atomic origin "HEAD:main" "v${VERSION}"
 
       - name: Publish to Visual Studio Marketplace
         if: inputs.publish_marketplace
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
           VERSION: ${{ steps.version.outputs.version }}
-        run: npx --yes @vscode/vsce publish --packagePath "git-topology-viewer-${VERSION}.vsix"
+          RETRY_TAG: ${{ inputs.retry_tag }}
+        run: |
+          args=(--oidc --packagePath "git-topology-viewer-${VERSION}.vsix")
+          if [[ -n "$RETRY_TAG" ]]; then
+            args+=(--skip-duplicate)
+          fi
+          npx --yes @vscode/vsce@4.0.2 publish "${args[@]}"
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
-        run: gh release create "v${VERSION}" "git-topology-viewer-${VERSION}.vsix" --generate-notes --title "v${VERSION}"
+        run: |
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            echo "GitHub release v${VERSION} already exists; leaving it unchanged."
+          else
+            gh release create "v${VERSION}" "git-topology-viewer-${VERSION}.vsix" --verify-tag --generate-notes --title "v${VERSION}"
+          fi
