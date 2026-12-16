@@ -89,7 +89,7 @@ jobs:
       - name: Package extension
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: npx --yes @vscode/vsce@4.0.2 package --no-dependencies --out "git-topology-viewer-${VERSION}.vsix"
+        run: npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out "git-topology-viewer-${VERSION}.vsix"
 
       - name: Commit version and tag
         if: inputs.retry_tag == ''
@@ -113,7 +113,7 @@ jobs:
           if [[ -n "$RETRY_TAG" ]]; then
             args+=(--skip-duplicate)
           fi
-          npx --yes @vscode/vsce@4.0.2 publish "${args[@]}"
+          npx --yes @vscode/vsce@4.1.1 publish "${args[@]}"
 
       - name: Create GitHub release
         env:
